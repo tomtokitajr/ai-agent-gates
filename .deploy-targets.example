@@ -1,0 +1,5 @@
+# Allowed deploy targets for this project.
+# One target per line. Lines starting with # are ignored.
+# The deploy gate checks --target / --target-org / -o flags against this list.
+dev-sandbox
+staging
