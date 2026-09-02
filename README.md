@@ -1,22 +1,74 @@
 # ai-agent-gates
 
+```
+         +---+    +---+    +---+
+model >--| 1 |-->-| 2 |-->-| 3 |-->- tool
+         +---+    +---+    +---+
+          |        |        |
+        BLOCK    BLOCK    BLOCK
+```
+
+![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue)
+![License MIT](https://img.shields.io/badge/license-MIT-green)
+![Dependencies 0](https://img.shields.io/badge/dependencies-0-brightgreen)
+
 Pre-action gates for AI agents. Mechanical enforcement, not behavioral suggestions.
 
-Three standalone Python gates that intercept tool calls before execution and block unsafe actions. Zero dependencies. Works as Python imports (SDK agents) or CLI scripts (hook-based agents). Tested with Claude and Gemini.
+> *They don't degrade over long sessions. They can't be talked past.*
 
-## The Problem
+Standalone Python gates that intercept tool calls before execution and block unsafe actions. Zero dependencies. Works as Python imports (SDK agents) or as Claude Code pre-tool hooks.
 
-Telling your AI agent "be careful" in a system prompt works until context compression wipes the instruction, or the model decides its confidence outweighs your caution. Pre-action gates run outside the model. They don't degrade over long sessions. They can't be talked past.
+32 tests, no pytest required: `python tests/test_gates.py`
+
+## Why These Exist
+
+Each gate traces to a specific production incident:
+
+```
+  INCIDENT                                    GATE
+  ==========================================  ==========================
+  >>> 54 files, one missing flag              gates/deploy_gate.py
+      from the wrong environment
+
+  >>> A debugging session almost leaked        gates/secret_scanner.py
+      an API key into the agent transcript
+
+  >>> The AI deferred a data lookup it         gates/placeholder_detector.py
+      could have done itself
+```
+
+These gates were extracted from a production AI operations system that has run daily for over a year across 40+ projects. Telling your AI agent "be careful" in a system prompt works until context compression wipes the instruction, or the model decides its confidence outweighs your caution. Pre-action gates run outside the model.
 
 ## Gates Included
 
-| Gate | What It Prevents | File |
-|------|-----------------|------|
-| **Deploy Target** | Deploys to unauthorized environments | `gates/deploy_gate.py` |
-| **Secret Scanner** | Hardcoded API keys/tokens in commands | `gates/secret_scanner.py` |
-| **Placeholder Detector** | AI deferring data lookup with "[TODO: paste X]" | `gates/placeholder_detector.py` |
+```
+  +--[ deploy_gate.py ]------------------------------------+
+  |                                                        |
+  |  Blocks deploys to unauthorized environments.          |
+  |  Detects missing target flags, validates against       |
+  |  an allowlist, handles chained commands per-segment.   |
+  |                                                        |
+  +--------------------------------------------------------+
 
-Every gate returns `(allowed: bool, reason: str)`. The placeholder detector uses progressive escalation: warning on first offense, hard block on repeat.
+  +--[ secret_scanner.py ]---------------------------------+
+  |                                                        |
+  |  Catches hardcoded secrets in commands AND file writes. |
+  |  12 pattern families including API keys, bearer        |
+  |  tokens, AWS, GitHub PATs, private key blocks.         |
+  |  Env-var references pass through.                      |
+  |                                                        |
+  +--------------------------------------------------------+
+
+  +--[ placeholder_detector.py ]---------------------------+
+  |                                                        |
+  |  Catches TODO/TBD/FIXME placeholder patterns in edits. |
+  |  Progressive escalation: warning on first offense,     |
+  |  hard block on repeat. TTL-based strike counter.       |
+  |                                                        |
+  +--------------------------------------------------------+
+```
+
+Every gate returns `(allowed: bool, reason: str)`.
 
 ## Quick Start
 
@@ -25,9 +77,14 @@ Every gate returns `(allowed: bool, reason: str)`. The placeholder detector uses
 ```python
 from gates import check_deploy_target, check_for_secrets
 
-ok, reason = check_for_secrets("Bash", {"command": "curl -H 'Bearer sk-abc123...'"})
+ok, reason = check_for_secrets(
+    "Bash",
+    {"command": "curl -H 'Authorization: Bearer sk-live-4f9a2c7e1b8d3a6f0c5e'"},
+)
 if not ok:
     print(f"Blocked: {reason}")
+    # >>> Blocked: Possible secret in bash content (pattern: openai-key, col 41).
+    #     Use environment variables instead.
 ```
 
 See `examples/sdk_integration.py` for a full wrapper that chains all three gates.
@@ -35,9 +92,10 @@ See `examples/sdk_integration.py` for a full wrapper that chains all three gates
 ### As CLI scripts (hook-based agents)
 
 ```bash
-echo '{"tool_name":"Bash","tool_input":{"command":"deploy --target production"}}' \
+echo '{"tool_name":"Bash","tool_input":{"command":"deploy --source-dir app/"}}' \
   | python gates/deploy_gate.py
 # Exit code 0 = allow, 2 = block (reason on stderr)
+# >>> BLOCK: Deploy command has no target flag.
 ```
 
 See `examples/cli_wrapper.sh` for the full pattern.
@@ -53,19 +111,65 @@ cp .deploy-targets.example .deploy-targets
 
 No `pip install`. No dependencies. Python 3.8+ standard library only.
 
+Targets are compared as literal strings. `--target $ENV` will be blocked; resolve variables before the deploy call or add the resolved names to `.deploy-targets`.
+
 ## The Gate Contract
 
 Every gate follows the same interface:
 
-**Input:** `tool_name` (str) + `tool_input` (dict)
-
-**Output:** `(allowed: bool, reason: str)`
-
-- `allowed=True, reason=""` : pass silently
-- `allowed=True, reason="WARNING: ..."` : pass with advisory
-- `allowed=False, reason="..."` : hard block
+```
+  INPUT   tool_name (str) + tool_input (dict)
+            |
+            v
+  OUTPUT  (allowed: bool, reason: str)
+            |
+            +---> allowed=True,  reason=""          pass silently
+            +---> allowed=True,  reason="WARNING.." pass with advisory
+            +---> allowed=False, reason="..."       hard block
+```
 
 Build your own gates by following this contract. They compose naturally: chain them in sequence, first block stops the chain.
+
+## Customization
+
+Each gate has a `# --- Customize these for your stack ---` section at the top. Edit the patterns, verbs, and flags to match your deploy toolchain. The defaults are generic starting points.
+
+For platform-specific enforcement (Salesforce deploy guards, Kubernetes context enforcers), see the companion repos or fork this one.
+
+## Writing Your Own Gate
+
+```python
+import re
+
+DESTRUCTIVE = re.compile(r'\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r)\b')
+
+def check_destructive(tool_name, tool_input):
+    """Block recursive-force deletions."""
+    if tool_name != "Bash":
+        return True, ""
+    command = tool_input.get("command", "")
+    if DESTRUCTIVE.search(command):
+        return False, "Recursive force-delete blocked."
+    return True, ""
+```
+
+Add the CLI wrapper at the bottom if you need hook support:
+
+```python
+if __name__ == "__main__":
+    import sys, json
+    try:
+        data = json.load(sys.stdin)
+    except Exception:
+        sys.exit(0)  # fail-open on malformed input
+    ok, reason = check_destructive(
+        data.get("tool_name", ""),
+        data.get("tool_input", {}),
+    )
+    if not ok:
+        print(f"BLOCK: {reason}", file=sys.stderr)
+        sys.exit(2)
+```
 
 ## Base Instructions
 
@@ -75,41 +179,10 @@ Each gate works better when your AI model knows the gate exists. Pair mechanical
 > Before any deploy, push, or publish command, verify the target matches the `.deploy-targets` allowlist. If the target isn't listed, stop and ask.
 
 **Secret scanner:**
-> Never embed API keys, tokens, or secrets directly in commands. Always use environment variables.
+> Never embed API keys, tokens, or secrets directly in commands or file writes. Always use environment variables.
 
 **Placeholder detector:**
-> Never insert placeholder text like "[TODO: paste X]" when the data exists in project files. Search for it first.
-
-## Writing Your Own Gate
-
-```python
-def check_something(tool_name, tool_input):
-    """Your custom gate. Same contract as the included gates."""
-    if tool_name != "Bash":
-        return True, ""
-    command = tool_input.get("command", "")
-    if "rm -rf" in command:
-        return False, "Destructive command blocked."
-    return True, ""
-```
-
-Add the CLI wrapper at the bottom if you need hook support:
-
-```python
-if __name__ == "__main__":
-    import sys, json
-    data = json.load(sys.stdin)
-    ok, reason = check_something(data.get("tool_name", ""), data.get("tool_input", {}))
-    if not ok:
-        print(f"BLOCK: {reason}", file=sys.stderr)
-        sys.exit(2)
-```
-
-## Background
-
-These gates were extracted from a production AI system running daily for 200+ sessions. Each one traces to a specific incident. The deploy gate exists because 54 files nearly went to the wrong environment. The secret scanner exists because a debugging session almost leaked an API key. The placeholder detector exists because the AI deferred a data lookup it could have done itself.
-
-For the full story on why mechanical enforcement beats behavioral instructions, see [What Is Harness Engineering](https://tokita.online/what-is-harness-engineering/).
+> Never defer a data lookup with placeholder text when the data exists in project files. Search for it first.
 
 ## License
 
@@ -118,3 +191,5 @@ MIT
 ---
 
 Built by [Tom Tokita](https://tokita.online). AI operations architect, Manila.
+
+For the full story on why mechanical enforcement beats behavioral instructions, see [What Is Harness Engineering](https://tokita.online/what-is-harness-engineering/).

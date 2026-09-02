@@ -1,4 +1,9 @@
 """Example: Using gates as Python imports in an SDK-based agent."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from gates import check_deploy_target, check_for_secrets, check_for_placeholders
 
 GATES = [check_deploy_target, check_for_secrets, check_for_placeholders]
@@ -25,22 +30,19 @@ def run_tool_with_gates(tool_name, tool_input, execute_fn):
 
 
 if __name__ == "__main__":
-    # Quick demo
     def mock_execute(name, inp):
         return f"Executed {name}: {inp}"
 
-    # This should be blocked (no .deploy-targets file)
     result = run_tool_with_gates(
         "Bash",
         {"command": "deploy --target production"},
-        mock_execute
+        mock_execute,
     )
     print(result)
 
-    # This should pass
     result = run_tool_with_gates(
         "Bash",
         {"command": "echo hello"},
-        mock_execute
+        mock_execute,
     )
     print(result)

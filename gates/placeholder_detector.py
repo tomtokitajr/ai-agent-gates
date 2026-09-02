@@ -3,6 +3,7 @@
 import sys
 import json
 import re
+import time
 import tempfile
 from pathlib import Path
 
@@ -13,19 +14,31 @@ PATTERNS = [
                re.IGNORECASE),
 ]
 
-STRIKE_FILE = Path(tempfile.gettempdir()) / "gate_placeholder_strikes.txt"
+STRIKE_FILE = Path(tempfile.gettempdir()) / "gate_placeholder_strikes.json"
+STRIKE_TTL = 14400
+
+EXEMPT_PATH_FRAGMENTS = (
+    "/gates/", "/hooks/", "/tests/", "/rules/", "/protocols/",
+    "README", "CONTRIBUTING", ".template", ".example",
+)
 
 
 def _get_strikes():
     try:
-        return int(STRIKE_FILE.read_text().strip())
+        d = json.loads(STRIKE_FILE.read_text())
+        if time.time() - d.get("ts", 0) > STRIKE_TTL:
+            return 0
+        return int(d.get("n", 0))
     except Exception:
         return 0
 
 
 def _bump_strikes():
     n = _get_strikes() + 1
-    STRIKE_FILE.write_text(str(n))
+    try:
+        STRIKE_FILE.write_text(json.dumps({"n": n, "ts": time.time()}))
+    except Exception:
+        pass
     return n
 
 
@@ -39,10 +52,23 @@ def reset_strikes():
 
 def check_for_placeholders(tool_name, tool_input, max_strikes=2):
     """Returns (allowed: bool, reason: str). Escalates on repeat."""
-    if tool_name not in ("Edit", "Write"):
+    if tool_name not in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         return True, ""
 
-    content = tool_input.get("new_string", "") or tool_input.get("content", "")
+    fp = (tool_input.get("file_path") or "").replace("\\", "/")
+    if any(frag in fp for frag in EXEMPT_PATH_FRAGMENTS):
+        return True, ""
+
+    parts = [
+        tool_input.get("new_string") or "",
+        tool_input.get("content") or "",
+        tool_input.get("new_source") or "",
+    ]
+    parts += [
+        (e or {}).get("new_string") or ""
+        for e in (tool_input.get("edits") or [])
+    ]
+    content = "\n".join(p for p in parts if p)
     if not content:
         return True, ""
 
@@ -64,10 +90,13 @@ def check_for_placeholders(tool_name, tool_input, max_strikes=2):
 
 
 if __name__ == "__main__":
-    data = json.load(sys.stdin)
+    try:
+        data = json.load(sys.stdin)
+    except Exception:
+        sys.exit(0)
     ok, reason = check_for_placeholders(
         data.get("tool_name", ""),
-        data.get("tool_input", {})
+        data.get("tool_input", {}),
     )
     if reason and ok:
         print(reason, file=sys.stderr)

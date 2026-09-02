@@ -1,5 +1,10 @@
 # Allowed deploy targets for this project.
 # One target per line. Lines starting with # are ignored.
-# The deploy gate checks --target / --target-org / -o flags against this list.
+#
+# The deploy gate checks --target / --env / --stage flags against
+# this list. Deploy commands missing a target flag are also blocked.
+#
+# Add your own flags to TARGET_FLAGS in gates/deploy_gate.py
+# for platform-specific flags like --target-org or --context.
 dev-sandbox
 staging
